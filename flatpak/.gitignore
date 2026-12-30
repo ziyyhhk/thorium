@@ -1,0 +1,4 @@
+# Local DEB/AppImage/Flatpak outputs staged by the Linux build workflow.
+# Never commit these; they are build artifacts.
+thorium-browser.deb
+*.flatpak

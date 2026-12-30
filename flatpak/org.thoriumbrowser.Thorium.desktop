@@ -1,0 +1,23 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Thorium Browser
+GenericName=Web Browser
+Comment=Fast, minimal browser based on Chromium
+Exec=org.thoriumbrowser.Thorium %U
+Icon=org.thoriumbrowser.Thorium
+Terminal=false
+StartupNotify=true
+StartupWMClass=thorium-browser
+Keywords=browser;web;internet;
+Categories=Network;WebBrowser;
+MimeType=application/pdf;application/rdf+xml;application/rss+xml;application/xhtml+xml;application/xml;image/gif;image/jpeg;image/png;image/webp;text/html;text/xml;x-scheme-handler/http;x-scheme-handler/https;
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=org.thoriumbrowser.Thorium --new-window %U
+
+[Desktop Action new-private-window]
+Name=New Incognito Window
+Exec=org.thoriumbrowser.Thorium --incognito

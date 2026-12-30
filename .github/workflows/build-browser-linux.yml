@@ -1,0 +1,480 @@
+# Build the Thorium browser for Linux (DEB, RPM, AppImage, optional Flatpak).
+#
+# THIS WORKFLOW IS DISPATCH-ONLY. It never runs on push or pull requests.
+#
+# It MUST run on a self-hosted runner labelled [self-hosted, linux, x64] with:
+#   - at least 150 GB of free disk space on the workspace volume,
+#   - at least 32 GB of RAM (28 GB is the hard preflight failure floor),
+#   - passwordless sudo for the Chromium build-dependency installer, or
+#     build dependencies pre-baked into the runner image,
+#   - network access to chromium.googlesource.com, github.com and flathub.org.
+#
+# Standard GitHub-hosted runners CANNOT build Thorium: ~14 GB of disk is
+# available versus the >=100 GB a pinned Chromium checkout plus build tree
+# needs, RAM and the 6-hour job limit are also insufficient. Do not change
+# runs-on to a GitHub-hosted label.
+#
+# This workflow has NEVER been run. The first dispatch is an experiment.
+# See docs/RELEASE_BUILDS.md.
+
+name: Build Thorium Browser (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: SIMD build profile (selects thorium_x86_profile in args.gn)
+        required: true
+        type: choice
+        default: avx
+        options:
+          - avx
+          - avx2_fma
+          - sse2
+      ref:
+        description: Thorium git ref to build (branch, tag or commit)
+        required: true
+        type: string
+        default: thorium-optimization
+      build_deb:
+        description: Build the DEB package
+        required: true
+        type: boolean
+        default: true
+      build_rpm:
+        description: Build the RPM package
+        required: true
+        type: boolean
+        default: true
+      build_appimage:
+        description: Build the AppImage from the DEB (requires build_deb)
+        required: true
+        type: boolean
+        default: true
+      build_flatpak:
+        description: Build a Flatpak bundle from the DEB (UNTESTED, requires build_deb)
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-browser-linux-${{ inputs.ref }}
+  cancel-in-progress: false
+
+# Pinned Chromium revision comes from version.py (THORIUM_VERSION).
+env:
+  THOR_DIR: ${{ github.workspace }}/thorium
+  CR_DIR: ${{ github.workspace }}/chromium/src
+  DEPOT_TOOLS_DIR: ${{ github.workspace }}/depot_tools
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  build:
+    name: Build Thorium (${{ inputs.profile }})
+    # Self-hosted only. See header comment. Do NOT switch to GitHub-hosted.
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 360
+
+    steps:
+      - name: Preflight checks (disk, memory)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Runner: ${RUNNER_NAME:-unknown} (${RUNNER_OS:-unknown}/${RUNNER_ARCH:-unknown})"
+          echo "Workspace: ${GITHUB_WORKSPACE}"
+          nproc
+          ulimit -Sn
+          ulimit -Hn
+
+          # Require at least 150 GB free on the filesystem holding the workspace.
+          free_kb="$(df -Pk "${GITHUB_WORKSPACE}" | awk 'NR == 2 { print $4 }')"
+          required_kb=$((150 * 1024 * 1024))
+          free_gb=$((free_kb / 1024 / 1024))
+          echo "Free disk on workspace volume: ${free_gb} GB (need >= 150 GB)"
+          if [[ "${free_kb}" -lt "${required_kb}" ]]; then
+            echo "::error::Preflight failed: only ${free_gb} GB free on ${GITHUB_WORKSPACE}; at least 150 GB is required for a Chromium checkout and build tree."
+            exit 1
+          fi
+
+          # Require at least 28 GB of RAM (32 GB recommended).
+          mem_kb="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)"
+          required_mem_kb=$((28 * 1024 * 1024))
+          mem_gb=$((mem_kb / 1024 / 1024))
+          echo "MemTotal: ${mem_gb} GB (need >= 28 GB, 32 GB recommended)"
+          if [[ "${mem_kb}" -lt "${required_mem_kb}" ]]; then
+            echo "::error::Preflight failed: only ${mem_gb} GB of RAM; at least 28 GB is required (32 GB recommended)."
+            exit 1
+          fi
+
+          if [[ "${{ inputs.build_appimage }}" == "true" && "${{ inputs.build_deb }}" != "true" ]]; then
+            echo "::error::build_appimage requires build_deb (the AppImage is built from the DEB)."
+            exit 1
+          fi
+          if [[ "${{ inputs.build_flatpak }}" == "true" && "${{ inputs.build_deb }}" != "true" ]]; then
+            echo "::error::build_flatpak requires build_deb (the Flatpak manifest unpacks the DEB)."
+            exit 1
+          fi
+
+      - name: Check out Thorium (${{ inputs.ref }})
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: thorium
+          persist-credentials: false
+
+      # Idempotent: apt-get install is a no-op when packages are present.
+      # Set THORIUM_SKIP_APT=1 in the runner environment to skip this step
+      # entirely when dependencies are pre-baked into the image.
+      # Requires passwordless sudo (sudo -n) or a root runner.
+      - name: Install base build tools (apt)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "${THORIUM_SKIP_APT:-0}" == "1" ]]; then
+            echo "THORIUM_SKIP_APT=1; skipping apt installation (dependencies pre-baked)."
+            exit 0
+          fi
+
+          sudo_cmd=()
+          if [[ "$(id -u)" -eq 0 ]]; then
+            sudo_cmd=()
+          elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            sudo_cmd=(sudo -n)
+          else
+            echo "::error::No passwordless sudo available. Either grant the runner passwordless sudo, or pre-bake the Chromium Linux build dependencies into the image and set THORIUM_SKIP_APT=1."
+            exit 1
+          fi
+
+          export DEBIAN_FRONTEND=noninteractive
+          "${sudo_cmd[@]}" apt-get update
+          "${sudo_cmd[@]}" apt-get install -y --no-install-recommends \
+            ca-certificates \
+            git \
+            curl \
+            wget \
+            python3 \
+            python3-dev \
+            python3-pip \
+            sudo \
+            xz-utils \
+            zstd \
+            file \
+            jq \
+            rpm \
+            dpkg-dev \
+            fakeroot \
+            desktop-file-validate \
+            imagemagick \
+            binutils
+          echo "Base build tools installed."
+
+      - name: Install or update depot_tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ -d "${DEPOT_TOOLS_DIR}/.git" ]]; then
+            echo "depot_tools already present at ${DEPOT_TOOLS_DIR}; updating."
+            git -C "${DEPOT_TOOLS_DIR}" fetch --depth 1 origin main
+            git -C "${DEPOT_TOOLS_DIR}" checkout --detach --force FETCH_HEAD
+          else
+            git clone --depth 1 \
+              https://chromium.googlesource.com/chromium/tools/depot_tools.git \
+              "${DEPOT_TOOLS_DIR}"
+          fi
+          echo "${DEPOT_TOOLS_DIR}" >> "${GITHUB_PATH}"
+          export DEPOT_TOOLS_DIR
+          export PATH="${DEPOT_TOOLS_DIR}:${PATH}"
+          echo "gclient: $(command -v gclient)"
+          echo "gn: $(command -v gn || true)"
+          echo "autoninja: $(command -v autoninja || true)"
+
+      # Chromium 160.0.8195.84, pinned by version.py (THORIUM_VERSION).
+      # version.py --download refuses to touch a non-empty directory, so when
+      # a previous run left a checkout behind we reuse it via plain version.py
+      # (force-checkout of the pinned tag + gclient sync --no-history).
+      - name: Sync pinned Chromium 160.0.8195.84 (shallow, no history)
+        shell: bash
+        env:
+          DEPOT_TOOLS_DIR: ${{ env.DEPOT_TOOLS_DIR }}
+        run: |
+          set -Eeuo pipefail
+          export PATH="${DEPOT_TOOLS_DIR}:${PATH}"
+          cd "${THOR_DIR}"
+
+          if [[ -d "${CR_DIR}/.git" ]]; then
+            echo "Reusing existing Chromium checkout at ${CR_DIR}"
+            python3 version.py \
+              --chromium-src "${CR_DIR}" \
+              --thorium-root "${THOR_DIR}" \
+              --depot-tools "${DEPOT_TOOLS_DIR}"
+          else
+            echo "Creating shallow single-revision Chromium checkout at ${CR_DIR}"
+            python3 version.py --download \
+              --chromium-src "${CR_DIR}" \
+              --thorium-root "${THOR_DIR}" \
+              --depot-tools "${DEPOT_TOOLS_DIR}"
+          fi
+
+      # Same installer the repository's get_repo.py uses, against the synced
+      # tree. Idempotent; requires passwordless sudo (or root) unless
+      # THORIUM_SKIP_APT=1 with deps pre-baked.
+      - name: Install Chromium Linux build dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "${THORIUM_SKIP_APT:-0}" == "1" ]]; then
+            echo "THORIUM_SKIP_APT=1; skipping install-build-deps.sh."
+            exit 0
+          fi
+
+          installer="${CR_DIR}/build/install-build-deps.sh"
+          if [[ ! -f "${installer}" ]]; then
+            echo "::error::Chromium build dependency installer is missing: ${installer}"
+            exit 1
+          fi
+          sudo_cmd=(sudo -n)
+          if [[ "$(id -u)" -eq 0 ]]; then
+            sudo_cmd=()
+          elif ! sudo -n true 2>/dev/null; then
+            echo "::error::install-build-deps.sh needs passwordless sudo; pre-bake deps and set THORIUM_SKIP_APT=1 instead."
+            exit 1
+          fi
+          cd "${CR_DIR}"
+          "${sudo_cmd[@]}" ./build/install-build-deps.sh --arm --chromeos-fonts
+
+      - name: Apply the Thorium overlay and patch series
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -Eeuo pipefail
+          cd "${THOR_DIR}"
+
+          setup_args=(--chromium-src "${CR_DIR}" --thorium-root "${THOR_DIR}")
+          # sse2 selects conditional patches in the patch series; avx and
+          # avx2_fma use the default patch series and differ only in args.gn.
+          if [[ "${PROFILE}" == "sse2" ]]; then
+            setup_args+=(--sse2)
+          fi
+          python3 setup.py "${setup_args[@]}"
+
+      # No profile selection environment variable exists in the repo; the
+      # SIMD profile is selected by the thorium_x86_profile GN arg. We start
+      # from the in-tree args.gn (avx) and rewrite that one line.
+      # NOTE: the in-tree SSE2 template (other/SSE2/args_SSE2.gn) targets
+      # 32-bit Linux and is intentionally not used for this x64 workflow.
+      - name: Configure GN (profile ${{ inputs.profile }})
+        shell: bash
+        env:
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -Eeuo pipefail
+          export PATH="${DEPOT_TOOLS_DIR}:${PATH}"
+
+          out_dir="${CR_DIR}/out/thorium"
+          mkdir -p "${out_dir}"
+          cp "${THOR_DIR}/args.gn" "${out_dir}/args.gn"
+
+          python3 - "${out_dir}/args.gn" "${PROFILE}" <<'EOF'
+          import re
+          import sys
+
+          args_gn, profile = sys.argv[1], sys.argv[2]
+          if profile not in ("avx", "avx2_fma", "sse2"):
+              raise SystemExit(f"unsupported profile: {profile}")
+          text = open(args_gn, encoding="utf-8").read()
+          updated, count = re.subn(
+              r'^thorium_x86_profile = "[^"]*"$',
+              f'thorium_x86_profile = "{profile}"',
+              text,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          if count != 1:
+              raise SystemExit("thorium_x86_profile line not found in args.gn")
+          with open(args_gn, "w", encoding="utf-8", newline="\n") as handle:
+              handle.write(updated)
+          print(f"thorium_x86_profile set to {profile}")
+          EOF
+          grep -E '^thorium_x86_profile = "(avx|avx2_fma|sse2)"$' "${out_dir}/args.gn"
+
+          cd "${CR_DIR}"
+          gn gen out/thorium
+          gn args out/thorium --list > "${GITHUB_WORKSPACE}/gn-args-list.txt"
+
+      # Target names verified from the repo (build.py: default Linux phases
+      # build thorium, chrome/installer/linux:stable_deb and
+      # chrome/installer/linux:stable_rpm).
+      - name: Build (thorium + DEB + RPM)
+        shell: bash
+        env:
+          BUILD_DEB: ${{ inputs.build_deb }}
+          BUILD_RPM: ${{ inputs.build_rpm }}
+        run: |
+          set -Eeuo pipefail
+          export PATH="${DEPOT_TOOLS_DIR}:${PATH}"
+          cd "${THOR_DIR}"
+
+          expect=(--expect-os linux --expect-cpu x64)
+          if [[ "${BUILD_DEB}" == "true" && "${BUILD_RPM}" == "true" ]]; then
+            python3 build.py "${expect[@]}"
+          elif [[ "${BUILD_DEB}" == "true" ]]; then
+            python3 build.py "${expect[@]}" --target thorium --target chrome/installer/linux:stable_deb
+          elif [[ "${BUILD_RPM}" == "true" ]]; then
+            python3 build.py "${expect[@]}" --target thorium --target chrome/installer/linux:stable_rpm
+          else
+            echo "Both build_deb and build_rpm are false; building the browser only."
+            python3 build.py "${expect[@]}" --no-installer
+          fi
+
+      - name: Locate packages
+        id: packages
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          shopt -s nullglob
+
+          debs=("${CR_DIR}"/out/thorium/thorium-browser_*.deb)
+          rpms=("${CR_DIR}"/out/thorium/thorium-browser_*.rpm)
+          printf 'DEBs: %s\n' "${debs[@]:-none}"
+          printf 'RPMs: %s\n' "${rpms[@]:-none}"
+
+          if [[ "${{ inputs.build_deb }}" == "true" && "${#debs[@]}" -ne 1 ]]; then
+            echo "::error::expected exactly one thorium-browser_*.deb in ${CR_DIR}/out/thorium, found ${#debs[@]}"
+            exit 1
+          fi
+          if [[ "${{ inputs.build_rpm }}" == "true" && "${#rpms[@]}" -ne 1 ]]; then
+            echo "::error::expected exactly one thorium-browser_*.rpm in ${CR_DIR}/out/thorium, found ${#rpms[@]}"
+            exit 1
+          fi
+          if [[ "${#debs[@]}" -eq 1 ]]; then
+            echo "deb_path=${debs[0]}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      # Prerequisites (installed above or documented in docs/RELEASE_BUILDS.md):
+      # dpkg-deb, wget, ImageMagick 'convert', file, desktop-file-validate,
+      # plus network access: pkg2appimage downloads AppImage tooling from
+      # github.com at build time. The AppImage is optional but NOT allowed to
+      # fail silently; it hard-fails the job on error.
+      - name: Build AppImage from the DEB
+        if: ${{ inputs.build_appimage }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "${THOR_DIR}"
+          deb="$(find "${CR_DIR}/out/thorium" -maxdepth 1 -name 'thorium-browser_*.deb' -print -quit)"
+          if [[ -z "${deb}" ]]; then
+            echo "::error::no DEB found to build the AppImage from"
+            exit 1
+          fi
+          for tool in dpkg-deb wget convert desktop-file-validate file; do
+            if ! command -v "${tool}" >/dev/null 2>&1; then
+              echo "::error::required AppImage tool not found in PATH: ${tool}"
+              exit 1
+            fi
+          done
+          python3 infra/APPIMAGE/appimage.py build "${deb}"
+
+      # UNTESTED. The Flatpak manifest unpacks the DEB into /app; it has
+      # never been exercised. Base runtime org.freedesktop.Platform/Sdk
+      # 25.08 (existence verified on flathub, 2026-12-30).
+      - name: Install Flatpak tooling
+        if: ${{ inputs.build_flatpak }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [[ "${THORIUM_SKIP_APT:-0}" == "1" ]]; then
+            echo "THORIUM_SKIP_APT=1; skipping flatpak tooling install."
+            command -v flatpak-builder >/dev/null 2>&1 || {
+              echo "::error::flatpak-builder not found and THORIUM_SKIP_APT=1"
+              exit 1
+            }
+            exit 0
+          fi
+          sudo_cmd=(sudo -n)
+          if [[ "$(id -u)" -eq 0 ]]; then
+            sudo_cmd=()
+          elif ! sudo -n true 2>/dev/null; then
+            echo "::error::flatpak tooling install needs passwordless sudo; pre-bake flatpak and flatpak-builder and set THORIUM_SKIP_APT=1."
+            exit 1
+          fi
+          export DEBIAN_FRONTEND=noninteractive
+          "${sudo_cmd[@]}" apt-get update
+          "${sudo_cmd[@]}" apt-get install -y --no-install-recommends \
+            flatpak \
+            flatpak-builder \
+            elfutils
+          flatpak --user remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+
+      - name: Build Flatpak bundle (UNTESTED)
+        if: ${{ inputs.build_flatpak }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          deb="$(find "${CR_DIR}/out/thorium" -maxdepth 1 -name 'thorium-browser_*.deb' -print -quit)"
+          if [[ -z "${deb}" ]]; then
+            echo "::error::no DEB found to build the Flatpak from"
+            exit 1
+          fi
+          cp "${deb}" "${THOR_DIR}/flatpak/thorium-browser.deb"
+
+          repo_dir="${GITHUB_WORKSPACE}/flatpak-repo"
+          build_dir="${GITHUB_WORKSPACE}/flatpak-build"
+          rm -rf "${build_dir}"
+          flatpak-builder --user --force-clean \
+            --install-deps-from=flathub \
+            --repo="${repo_dir}" \
+            --default-branch=stable \
+            "${build_dir}" \
+            "${THOR_DIR}/flatpak/org.thoriumbrowser.Thorium.yml"
+          flatpak build-bundle "${repo_dir}" \
+            "${repo_dir}/Thorium_Browser.flatpak" \
+            org.thoriumbrowser.Thorium stable
+          ls -lh "${repo_dir}"
+
+      - name: Upload DEB artifact
+        if: ${{ inputs.build_deb }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-browser-deb-${{ inputs.profile }}
+          path: ${{ env.CR_DIR }}/out/thorium/thorium-browser_*.deb
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload RPM artifact
+        if: ${{ inputs.build_rpm }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-browser-rpm-${{ inputs.profile }}
+          path: ${{ env.CR_DIR }}/out/thorium/thorium-browser_*.rpm
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload AppImage artifact
+        if: ${{ inputs.build_appimage }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-browser-appimage-${{ inputs.profile }}
+          path: ${{ env.THOR_DIR }}/infra/APPIMAGE/out/Thorium*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload Flatpak artifact
+        if: ${{ inputs.build_flatpak }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-browser-flatpak-${{ inputs.profile }}
+          path: ${{ github.workspace }}/flatpak-repo/Thorium_Browser.flatpak
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

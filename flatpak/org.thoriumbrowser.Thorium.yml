@@ -1,0 +1,100 @@
+# Flatpak manifest for Thorium Browser (Linux).
+#
+# app-id: org.thoriumbrowser.Thorium
+#
+# STATUS: UNTESTED. This manifest has never been built. It packages the
+# thorium-browser DEB produced by the Linux browser build
+# (.github/workflows/build-browser-linux.yml) by unpacking it into /app.
+#
+# How Thorium is normally packaged: Chromium's DEB/RPM packaging
+# (other/thorium-linux-installer-packaging.patch) installs the browser under
+# /opt/chromium.org/thorium with a wrapper at /opt/chromium.org/thorium/thorium
+# and assets such as thorium.svg. The DEB does NOT ship hicolor icons, so the
+# scalable icon installed below comes from the overlay's real logo
+# (src/chrome/app/theme/chromium/product_logo.svg), the same artwork setup.py
+# installs as the application icon. No artwork is fabricated here.
+#
+# Build (from the Thorium repository root, after copying the built DEB next to
+# this manifest as ./thorium-browser.deb):
+#
+#   cp "$CR_DIR/out/thorium/thorium-browser_*.deb" flatpak/thorium-browser.deb
+#   flatpak-builder --user --force-clean \
+#     --install-deps-from=flathub \
+#     --repo=flatpak-repo flatpak-build \
+#     flatpak/org.thoriumbrowser.Thorium.yml
+#   flatpak build-bundle flatpak-repo flatpak-repo/Thorium_Browser.flatpak \
+#     org.thoriumbrowser.Thorium stable
+#
+# Notes and assumptions:
+#   - Base runtime/SDK: org.freedesktop.Platform/Sdk 25.08 (existence verified
+#     on Flathub via `flatpak remote-info`, 2026-12-30). 24.08 is the previous
+#     stable and can be substituted by editing runtime-version/sdk-version.
+#   - The manifest is self-contained apart from ../src/... product_logo.svg,
+#     which must remain at that path relative to this file (i.e. build from a
+#     full Thorium checkout).
+#   - The Chromium sandbox (chrome_sandbox, SUID) cannot rely on host
+#     permissions inside Flatpak; Chromium in a Flatpak sandbox normally
+#     relies on user namespaces. If the sandbox fails to start, test with
+#     `flatpak run org.thoriumbrowser.Thorium --no-sandbox` (less safe; only
+#     for diagnosis) or use the zypak approach used by org.chromium.Chromium.
+#     This is unresolved and untested.
+#   - finish-args are a minimal browser set (network, IPC, X11 and Wayland,
+#     PulseAudio, DRI, downloads, notifications, Secret Service). They have
+#     not been audited against a running Thorium.
+app-id: org.thoriumbrowser.Thorium
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-version: '25.08'
+command: org.thoriumbrowser.Thorium
+separate-locales: false
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.secrets
+  # Thorium is Chromium-based; user data lives in ~/.config/thorium.
+  - --persist=.config/thorium
+  - --persist=.cache/thorium
+
+modules:
+  - name: thorium-browser
+    buildsystem: simple
+    build-commands:
+      # Unpack the DEB: ar(1) + tar(1) avoid depending on dpkg in the SDK.
+      - ar x thorium-browser.deb
+      - mkdir -p deb-root
+      - tar -xf data.tar.* -C deb-root
+      # DEB payload: /opt/chromium.org/thorium (wrapper, binary, libs,
+      # resources). Install it under /app/lib/thorium.
+      - mkdir -p /app/lib/thorium
+      - cp -a deb-root/opt/chromium.org/thorium/. /app/lib/thorium/
+      # The DEB ships its own launcher at /app/lib/thorium/thorium
+      # (INSTALLDIR/thorium). Wrap it so `flatpak run` gets a stable command.
+      - install -Dm755 org.thoriumbrowser.Thorium.sh /app/bin/org.thoriumbrowser.Thorium
+      - install -Dm644 org.thoriumbrowser.Thorium.desktop /app/share/applications/org.thoriumbrowser.Thorium.desktop
+      - install -Dm644 org.thoriumbrowser.Thorium.metainfo.xml /app/share/metainfo/org.thoriumbrowser.Thorium.metainfo.xml
+      # Real Thorium artwork from the overlay (see header note).
+      - install -Dm644 product_logo.svg /app/share/icons/hicolor/scalable/apps/org.thoriumbrowser.Thorium.svg
+    sources:
+      # Place the built DEB here before building (see header). Name it
+      # exactly thorium-browser.deb.
+      - type: file
+        path: thorium-browser.deb
+        # DEB SHA-256 should be recorded here for reproducible builds once
+        # a real DEB exists; omitted because no build has ever run.
+      - type: file
+        path: ../src/chrome/app/theme/chromium/product_logo.svg
+        dest-filename: product_logo.svg
+      - type: file
+        path: org.thoriumbrowser.Thorium.sh
+      - type: file
+        path: org.thoriumbrowser.Thorium.desktop
+      - type: file
+        path: org.thoriumbrowser.Thorium.metainfo.xml
