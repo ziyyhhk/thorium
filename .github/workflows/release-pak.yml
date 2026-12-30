@@ -534,6 +534,7 @@ jobs:
             release/pak-macos-aarch64 \
             release/pak-macos-x86_64 \
             release/SHA256SUMS.txt \
+            --repo "${{ github.repository }}" \
             --title "Thorium PAK tools $TAG (Rust streaming pack optimizer)" \
             --notes-file release-notes.md \
             --target "$GH_SHA"
