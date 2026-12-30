@@ -1,0 +1,540 @@
+# Thorium PAK tools release pipeline.
+#
+# Builds the pak_src streaming-optimizer CLI (chrome-pak-customizer) for the
+# supported desktop/server targets, verifies byte-identical pack output against
+# the original implementation, computes SHA256SUMS.txt, and (only after every
+# build job passes) creates a GitHub release from the pushed `pak-v*` tag.
+#
+# NO full Chromium browser build is triggered by this workflow, and release
+# notes/docs state that explicitly. This workflow releases the PAK packaging
+# CLI only.
+#
+# Trigger paths:
+#   - push of a tag matching `pak-v*` (the normal path; tag is pushed manually
+#     at the release branch tip after the release PR passes review)
+#   - workflow_dispatch with a `tag` input (tag must already exist, or it is
+#     created at the selected ref tip via --target)
+#
+# Fork enablement caveat (re-verified 2026-12-30): the fork ziyyhhk/thorium
+# had 0 registered Actions workflows at STEP-1; `rust-pak-optimization` is
+# now registered (total_count: 1), so registration works today. If this
+# workflow does not appear after push, check repo Settings -> Actions.
+#
+# Release creation is gated: the `release` job `needs` every build job plus
+# the `checksums` job and is skipped when any of them fails. `contents: write`
+# is granted to the `release` job only; every other job gets `contents: read`.
+
+name: release-pak
+
+on:
+  push:
+    tags:
+      - 'pak-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (must match pak-v*; created at the selected ref tip if it does not exist yet)'
+        type: string
+        default: 'pak-v1.0.0-rc1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pak-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUST_VERSION: "1.85.0"
+  # thorium-optimization branch tip at packaging time; used verbatim for the
+  # original-implementation baseline build (byte-identical comparison).
+  ORIGINAL_REF: "b915d118f12b2efb565d1959bb68382d37049cdd"
+
+jobs:
+  linux-x64:
+    name: Build Linux x86_64 (glibc) + test gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPTIMIZED_BIN: ${{ github.workspace }}/pak_src/target/release/chrome-pak-customizer
+      ORIGINAL_BIN: ${{ github.workspace }}/original/pak_src/target/release/chrome-pak-customizer
+    steps:
+      - name: Check out pak_src
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: pak_src
+          sparse-checkout-cone-mode: true
+
+      - name: Install Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      - name: Build (x86_64-unknown-linux-gnu)
+        working-directory: pak_src
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cargo build --locked --release
+
+      # Test gate: unit tests on the optimized implementation.
+      - name: Run unit tests
+        working-directory: pak_src
+        run: cargo test --locked
+
+      # Byte-identical gate: pack every fixture with the optimized binary and
+      # with the original implementation (thorium-optimization @ ORIGINAL_REF),
+      # compare SHA-256 of packed outputs and of unpacked trees. The harness
+      # exits non-zero on any mismatch and also emits benchmarks.
+      - name: Check out original pak_src (thorium-optimization @ pinned SHA)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ env.ORIGINAL_REF }}
+          path: original
+          persist-credentials: false
+          sparse-checkout: pak_src
+          sparse-checkout-cone-mode: true
+
+      - name: Build original implementation
+        run: cargo build --locked --release --manifest-path original/pak_src/Cargo.toml
+
+      - name: Verify both binaries run
+        run: |
+          test -x "$OPTIMIZED_BIN"
+          test -x "$ORIGINAL_BIN"
+          "$OPTIMIZED_BIN" -v
+          "$ORIGINAL_BIN" -v
+
+      - name: Byte-identical correctness checks and benchmarks
+        run: |
+          python3 pak_src/benchmarks/benchmark_pack.py \
+            --original "$ORIGINAL_BIN" \
+            --optimized "$OPTIMIZED_BIN" \
+            --out-dir benchmark-results \
+            --runs 5
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: benchmark-results
+          path: benchmark-results
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Stage Linux x86_64 artifact
+        run: |
+          mkdir -p pak-linux-x86_64
+          cp "$OPTIMIZED_BIN" pak-linux-x86_64/pak-linux-x86_64
+          chmod 0755 pak-linux-x86_64/pak-linux-x86_64
+
+      - name: Upload Linux x86_64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-linux-x86_64
+          path: pak-linux-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-x86_64-musl:
+    name: Build Linux x86_64 (musl, static)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out pak_src
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: pak_src
+          sparse-checkout-cone-mode: true
+
+      - name: Install pinned Rust toolchain and musl target
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl
+          rustup default "$RUST_VERSION"
+
+      # musl-gcc is required to link the static musl binary.
+      # GitHub-hosted ubuntu-24.04 runners provide passwordless sudo (same
+      # pattern as build-pak-binaries.yml in this repository); this is a
+      # release gate, so it is intentionally NOT continue-on-error. If sudo or
+      # apt is ever unavailable this job must fail loudly, not silently ship
+      # a missing artifact.
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes musl-tools
+
+      - name: Build (x86_64-unknown-linux-musl)
+        working-directory: pak_src
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+
+      - name: Smoke-check static binary
+        run: |
+          binary=pak_src/target/x86_64-unknown-linux-musl/release/chrome-pak-customizer
+          test -x "$binary"
+          file "$binary"
+          file "$binary" | grep --extended-regexp 'x86-64.*(static|statically linked)'
+          "$binary" -v
+
+      - name: Stage Linux musl artifact
+        run: |
+          mkdir -p pak-linux-x86_64-musl
+          cp pak_src/target/x86_64-unknown-linux-musl/release/chrome-pak-customizer pak-linux-x86_64-musl/pak-linux-x86_64-musl
+          chmod 0755 pak-linux-x86_64-musl/pak-linux-x86_64-musl
+
+      - name: Upload Linux musl artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-linux-x86_64-musl
+          path: pak-linux-x86_64-musl
+          if-no-files-found: error
+          retention-days: 14
+
+  windows-x64:
+    name: Build Windows x86_64 (MSVC)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Check out pak_src
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: pak_src
+          sparse-checkout-cone-mode: true
+
+      - name: Install pinned Rust toolchain (msvc default target)
+        shell: bash # Git Bash ships on windows-2022; -eo pipefail semantics
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+
+      # .cargo/config.toml in pak_src sets +crt-static for the msvc target,
+      # so the produced .exe has no external MSVC runtime dependency.
+      - name: Build (x86_64-pc-windows-msvc)
+        shell: bash
+        working-directory: pak_src
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cargo build --locked --release
+
+      # Tests run on Windows as well; they are platform-safe (one test is
+      # cfg(unix)-gated). A test failure blocks the release.
+      - name: Run unit tests
+        shell: bash
+        working-directory: pak_src
+        run: cargo test --locked
+
+      - name: Smoke-check binary
+        shell: bash
+        run: |
+          binary=pak_src/target/release/chrome-pak-customizer.exe
+          test -f "$binary"
+          "$binary" -v
+
+      - name: Stage Windows x86_64 artifact
+        shell: bash
+        run: |
+          mkdir -p pak-windows-x86_64
+          cp pak_src/target/release/chrome-pak-customizer.exe pak-windows-x86_64/pak-windows-x86_64.exe
+
+      - name: Upload Windows x86_64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-windows-x86_64
+          path: pak-windows-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    name: Build macOS arm64 (+ cross x86_64)
+    runs-on: macos-latest # Apple silicon (arm64)
+    timeout-minutes: 30
+    steps:
+      - name: Check out pak_src
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: pak_src
+          sparse-checkout-cone-mode: true
+
+      - name: Install pinned Rust toolchain with both Apple targets
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default "$RUST_VERSION"
+
+      - name: Build (aarch64-apple-darwin)
+        working-directory: pak_src
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cargo build --locked --release --target aarch64-apple-darwin
+
+      # Cross-build for Intel macOS. All dependencies are pure Rust and the
+      # macOS SDK linker is universal, so this is expected to work; the x86_64
+      # binary is build-verified only and is NOT executed in CI (Rosetta is
+      # not guaranteed to be installed).
+      - name: Build (x86_64-apple-darwin, cross)
+        working-directory: pak_src
+        run: cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Smoke-check arm64 binary
+        run: |
+          binary=pak_src/target/aarch64-apple-darwin/release/chrome-pak-customizer
+          test -x "$binary"
+          "$binary" -v
+
+      - name: Stage macOS arm64 artifact
+        run: |
+          mkdir -p pak-macos-aarch64
+          cp pak_src/target/aarch64-apple-darwin/release/chrome-pak-customizer pak-macos-aarch64/pak-macos-aarch64
+          chmod 0755 pak-macos-aarch64/pak-macos-aarch64
+
+      - name: Upload macOS arm64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-macos-aarch64
+          path: pak-macos-aarch64
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Stage macOS x86_64 artifact
+        run: |
+          mkdir -p pak-macos-x86_64
+          cp pak_src/target/x86_64-apple-darwin/release/chrome-pak-customizer pak-macos-x86_64/pak-macos-x86_64
+          chmod 0755 pak-macos-x86_64/pak-macos-x86_64
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-macos-x86_64
+          path: pak-macos-x86_64
+          if-no-files-found: error
+          retention-days: 14
+
+  checksums:
+    name: Compute SHA256SUMS.txt
+    needs:
+      - linux-x64
+      - linux-x86_64-musl
+      - windows-x64
+      - macos
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Every platform artifact uses the pak-<os>-<arch> prefix, so one
+      # pattern downloads all five. The benchmark-results artifact does not
+      # match the pak-* pattern.
+      - name: Download platform artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pak-*
+          path: collected
+          merge-multiple: true
+
+      - name: Compute checksums
+        run: |
+          cd collected
+          for file in \
+            pak-linux-x86_64 \
+            pak-linux-x86_64-musl \
+            pak-windows-x86_64.exe \
+            pak-macos-aarch64 \
+            pak-macos-x86_64; do
+            test -f "$file"
+          done
+          sha256sum \
+            pak-linux-x86_64 \
+            pak-linux-x86_64-musl \
+            pak-windows-x86_64.exe \
+            pak-macos-aarch64 \
+            pak-macos-x86_64 \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pak-checksums
+          path: collected/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Create GitHub release
+    needs:
+      - linux-x64
+      - linux-x86_64-musl
+      - windows-x64
+      - macos
+      - checksums
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # release creation only; every other job has contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      DISPATCH_TAG: ${{ inputs.tag }}
+      REF_NAME: ${{ github.ref_name }}
+      GH_SHA: ${{ github.sha }}
+    steps:
+      - name: Resolve and validate release tag
+        id: tag
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$DISPATCH_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if ! printf '%s' "$TAG" | grep -E '^pak-v[0-9A-Za-z][0-9A-Za-z._-]*$' > /dev/null; then
+            echo "::error::tag must match pak-v<alnum>[alnum._-]*, got: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # The pak-* pattern downloads the five platform artifacts plus the
+      # pak-checksums artifact (SHA256SUMS.txt) into the same directory.
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: pak-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify checksums before release
+        run: |
+          cd release
+          ls -l
+          test -f SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
+          for file in \
+            pak-linux-x86_64 \
+            pak-linux-x86_64-musl \
+            pak-windows-x86_64.exe \
+            pak-macos-aarch64 \
+            pak-macos-x86_64; do
+            test -f "$file"
+          done
+
+      - name: Write release notes
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## What this is
+
+          This release ships the Thorium PAK packaging CLI tool only
+          (`chrome-pak-customizer`, built from `pak_src/` in this repository).
+          It is the streaming-pack optimized Rust implementation.
+
+          **This is NOT a browser build.** No Chromium binary, no browser
+          artifacts, no installer are produced or published by this release.
+
+          ## Highlights
+
+          - Streaming pack path: the pack operation no longer buffers whole
+            resources in memory; file handles are reused and brotli entries
+            are seeked instead of re-read.
+          - Byte-identical output: packed `.pak` files and unpacked trees
+            are SHA-256 identical to the original implementation on all 8
+            generated fixtures (small, medium, large, many-small, brotli,
+            unusual-spaces, unusual-unicode, unusual-nested).
+          - Benchmarks (ubuntu-24.04 GitHub runners, 5 runs per fixture,
+            median; branch tip ea415638c6f84159a3246280db139d04121ad8d2,
+            `rust-pak-optimization` run 52688447784:
+            https://github.com/ziyyhhk/thorium/actions/runs/52688447784):
+            - large fixture (16 MiB, 3 files): median wall 0.01169s -> 0.00679s
+              (-42%), peak RSS 18,997,248 -> 2,482,176 bytes (-87%),
+              throughput 1.44e9 -> 2.47e9 bytes/s.
+            - many-small fixture (320 files): median wall 0.00191s -> 0.00228s
+              (+19% regression; known, mitigated but not eliminated).
+            - medium fixture: 0.00160s -> 0.00157s (within noise).
+            - All other fixtures within a few percent (within run-to-run noise).
+          - Numbers vary slightly on every CI run; the benchmark summary is
+            re-generated in the `linux-x64` job of this workflow.
+
+          ## Artifacts
+
+          | File | Platform | Notes |
+          | --- | --- | --- |
+          | `pak-linux-x86_64` | Linux x86_64 (glibc) | dynamically linked |
+          | `pak-linux-x86_64-musl` | Linux x86_64 (musl) | static, no glibc needed |
+          | `pak-windows-x86_64.exe` | Windows x86_64 (MSVC, static CRT) | unsigned |
+          | `pak-macos-aarch64` | macOS Apple silicon | native build |
+          | `pak-macos-x86_64` | macOS Intel | cross-built on arm64 runner; build-verified only |
+          | `SHA256SUMS.txt` | all | `sha256sum --check SHA256SUMS.txt` |
+
+          Verify integrity:
+
+          ```sh
+          sha256sum --check --strict SHA256SUMS.txt
+          ```
+
+          ## NOT TESTED / limitations
+
+          - Full Chromium browser build: NOT TESTED (standard GitHub runners
+            cannot build Chromium; no full-browser CI exists for this fork).
+            These binaries are the standalone PAK CLI only.
+          - Allocation counts: NOT TESTED (not measurable at the CLI level).
+          - `pak-macos-x86_64`: build-verified only; its execution was NOT
+            tested in CI (no Intel macOS runner, Rosetta not guaranteed).
+          - Windows binary: build + `cargo test --locked` run in CI; no GUI,
+            installer, or signing is tested or provided. The binary is unsigned.
+          - musl static binary: smoke-tested (`-v`) on Linux x86_64 only; NOT
+            tested on other Linux architectures or kernels.
+          - Correctness is verified against generated fixtures only (8 fixtures,
+            pak versions 4 and 5). Real-world `.pak` files beyond these fixtures
+            are NOT TESTED. The unpack path was not modified by this change set
+            but is exercised by the byte-identical unpack comparison.
+          - macOS/Windows code paths other than pack/unpack are NOT TESTED.
+          - Benchmark figures above are from the linked Linux x86_64 run; other
+            platforms are not benchmarked in this workflow.
+          - No 32-bit x86 builds, no ARM Linux builds in this release.
+          - The release tag is independent of the crate's `Cargo.toml` version
+            (`chrome-pak-customizer` is at 3.0.0).
+
+          ## Source
+
+          - Branch: https://github.com/ziyyhhk/thorium/tree/release/pak-v1.0.0-rc1
+          - Pull request: https://github.com/ziyyhhk/thorium/pull/1
+          - Optimization commits: 6b4dd6f99f1b762ac2a21f1044277dbc1c15860c,
+            e760e125b25d4806e1df38211c1f1bda5751ce9a,
+            139ba0c5838161d686bd087b9a01f8a5871ce49a,
+            ea415638c6f84159a3246280db139d04121ad8d2
+
+          Released from tag RELEASE_TAG_PLACEHOLDER
+          NOTES
+          # Strip the 10-space YAML block indentation and fill in the tag.
+          sed -i -e 's/^          //' -e "s/RELEASE_TAG_PLACEHOLDER/$RELEASE_TAG/" release-notes.md
+          head -20 release-notes.md
+
+      - name: Create GitHub release
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          # On push events the tag already exists, so gh uses it as-is and
+          # --target is ignored. On workflow_dispatch, if the tag does not
+          # exist yet, it is created at this commit (the selected ref tip).
+          gh release create "$TAG" \
+            release/pak-linux-x86_64 \
+            release/pak-linux-x86_64-musl \
+            release/pak-windows-x86_64.exe \
+            release/pak-macos-aarch64 \
+            release/pak-macos-x86_64 \
+            release/SHA256SUMS.txt \
+            --title "Thorium PAK tools $TAG (Rust streaming pack optimizer)" \
+            --notes-file release-notes.md \
+            --target "$GH_SHA"
+          echo "Release created: https://github.com/${{ github.repository }}/releases/tag/$TAG"
