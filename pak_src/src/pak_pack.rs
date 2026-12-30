@@ -1,7 +1,7 @@
 // pub fn pak_pack
 
 use std::fs::{read, File};
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::pak_brotli::brotli_calculate_decompressed_size_from_reader;
@@ -20,6 +20,11 @@ use crate::pak_index::{pak_index_is_edge_v5, NumDigits, PakIndexCompression};
 use crate::PakIndex;
 
 const STREAM_BUFFER_CAPACITY: usize = 64 * 1024;
+// Retaining one open handle per resource avoids a second open at copy
+// time, but unbounded retention risks EMFILE. Above this many entries
+// (decided from the parsed index before any file is opened) handles are
+// dropped during planning and resources are reopened at copy time.
+const MAX_RETAINED_STREAMING_FILE_HANDLES: usize = 512;
 
 struct PakPackParts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDigits + 'static> {
     pak_index: PakIndex<T>,
@@ -35,6 +40,9 @@ struct PakPackStreamingResource {
     raw_len: usize,
     packed_len: usize,
     brotli_header: Option<[u8; BROTLI_HEADER_SIZE]>,
+    // Retained planning handle when the entry count is within
+    // MAX_RETAINED_STREAMING_FILE_HANDLES; None means reopen at copy time.
+    file: Option<File>,
 }
 
 struct PakPackStreamingParts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDigits + 'static> {
@@ -146,6 +154,7 @@ fn pak_pack_streaming_parts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
     index_dir: &Path,
 ) -> Result<PakPackStreamingParts<T>, PakError> {
     let pak_index = PakIndex::<T>::from_ini_buf(pak_index_buf)?;
+    let retain_handles = pak_index.entry_vec.len() <= MAX_RETAINED_STREAMING_FILE_HANDLES;
     let mut resources = Vec::with_capacity(pak_index.entry_vec.len());
     for entry in &pak_index.entry_vec {
         let file_path_buf = index_dir.join(&entry.file_name);
@@ -171,9 +180,15 @@ fn pak_pack_streaming_parts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
         let brotli_header = match entry.compression {
             PakIndexCompression::Raw => None,
             PakIndexCompression::BrotliCompressed => {
-                let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, file);
-                let size = brotli_calculate_decompressed_size_from_reader(&mut reader)
-                    .map_err(|err| PakPackBrotliDecompressError(file_path_buf.clone(), err))?;
+                // Borrow the handle so it can be retained for the copy
+                // phase; the seek to offset 0 there resets the position
+                // advanced by this counting read.
+                let size = {
+                    let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, &file);
+                    brotli_calculate_decompressed_size_from_reader(&mut reader).map_err(|err| {
+                        PakPackBrotliDecompressError(file_path_buf.clone(), err)
+                    })?
+                };
                 let mut header = [0u8; BROTLI_HEADER_SIZE];
                 header[..BROTLI_CONST.len()].copy_from_slice(&BROTLI_CONST);
                 let size_bytes = size.to_le_bytes();
@@ -194,6 +209,7 @@ fn pak_pack_streaming_parts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
             raw_len,
             packed_len,
             brotli_header,
+            file: if retain_handles { Some(file) } else { None },
         });
     }
     let pak_header = pak_index.header.as_ref();
@@ -241,9 +257,28 @@ fn pak_pack_streaming_parts<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
     })
 }
 
+fn pak_pack_copy_resource<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    raw_len: usize,
+) -> std::io::Result<()>
+where
+    R: Read,
+    W: Write,
+{
+    let copied = std::io::copy(reader, writer)?;
+    if copied != raw_len as u64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "resource file changed size while packing",
+        ));
+    }
+    Ok(())
+}
+
 fn pak_pack_write_streaming<T, W>(
     pak_index: &PakIndex<T>,
-    resources: &[PakPackStreamingResource],
+    resources: &mut [PakPackStreamingResource],
     resource_entries: &[PakEntry<T>],
     alias_size: usize,
     writer: &mut W,
@@ -257,18 +292,22 @@ where
         writer.write_all(entry.as_bytes())?;
     }
     writer.write_all(PakAlias::serialize_slice(&pak_index.alias_vec, alias_size))?;
-    for resource in resources {
+    for resource in resources.iter_mut() {
         if let Some(brotli_header) = &resource.brotli_header {
             writer.write_all(brotli_header)?;
         }
-        let file = File::open(&resource.file_path)?;
-        let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, file);
-        let copied = std::io::copy(&mut reader, writer)?;
-        if copied != resource.raw_len as u64 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "resource file changed size while packing",
-            ));
+        let raw_len = resource.raw_len;
+        match resource.file.as_mut() {
+            Some(file) => {
+                file.seek(SeekFrom::Start(0))?;
+                let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, &mut *file);
+                pak_pack_copy_resource(&mut reader, writer, raw_len)?;
+            }
+            None => {
+                let file = File::open(&resource.file_path)?;
+                let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, file);
+                pak_pack_copy_resource(&mut reader, writer, raw_len)?;
+            }
         }
     }
     Ok(())
@@ -279,7 +318,7 @@ fn pak_pack_index_path_impl<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
     index_dir: &Path,
     output_path: String,
 ) -> Result<PakPackStats, PakError> {
-    let parts = pak_pack_streaming_parts::<T>(pak_index_buf, index_dir)?;
+    let mut parts = pak_pack_streaming_parts::<T>(pak_index_buf, index_dir)?;
     let stats = PakPackStats {
         resource_count: parts.pak_index.header.read_resource_count(),
         alias_count: parts.pak_index.header.read_alias_count(),
@@ -292,7 +331,7 @@ fn pak_pack_index_path_impl<T: Copy + Into<u32> + Default + TryFrom<u32> + NumDi
     let mut writer = BufWriter::with_capacity(STREAM_BUFFER_CAPACITY, file);
     pak_pack_write_streaming(
         &parts.pak_index,
-        &parts.resources,
+        &mut parts.resources,
         &parts.resource_entries,
         parts.alias_size,
         &mut writer,
@@ -561,6 +600,26 @@ mod tests {
                 if path == dir.join("1.br")
         ));
         assert!(!output_path.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pak_pack_streaming_matches_vec_for_many_files() {
+        let dir = unique_temp_dir("streaming-many");
+        fs::create_dir_all(&dir).unwrap();
+        let mut index = String::from("[Global]\nversion=4\nencoding=0\n\n[Resources]\n");
+        for id in 1..=64u32 {
+            fs::write(
+                dir.join(format!("{0}.txt", id)),
+                format!("content-{0}", id).into_bytes(),
+            )
+            .unwrap();
+            index.push_str(&format!("{0}={0}.txt\n", id));
+        }
+        fs::write(dir.join("pak_index.ini"), index.as_bytes()).unwrap();
+
+        assert_streaming_path_matches_vec::<u16>(&dir);
 
         fs::remove_dir_all(&dir).unwrap();
     }
