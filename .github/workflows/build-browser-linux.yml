@@ -168,7 +168,7 @@ jobs:
             rpm \
             dpkg-dev \
             fakeroot \
-            desktop-file-validate \
+            desktop-file-utils \
             imagemagick \
             binutils
           echo "Base build tools installed."
