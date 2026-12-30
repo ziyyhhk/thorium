@@ -297,9 +297,15 @@ where
             writer.write_all(brotli_header)?;
         }
         let raw_len = resource.raw_len;
+        // Retained brotli handles were read during planning, so their
+        // offset must be reset; retained raw handles were never read
+        // (open + metadata only), so their offset is already 0.
+        let needs_seek = resource.brotli_header.is_some();
         match resource.file.as_mut() {
             Some(file) => {
-                file.seek(SeekFrom::Start(0))?;
+                if needs_seek {
+                    file.seek(SeekFrom::Start(0))?;
+                }
                 let mut reader = BufReader::with_capacity(STREAM_BUFFER_CAPACITY, &mut *file);
                 pak_pack_copy_resource(&mut reader, writer, raw_len)?;
             }
