@@ -1,0 +1,280 @@
+name: Build Thorium (macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Thorium Git ref to build (branch, tag, or commit SHA)
+        required: true
+        default: thorium-optimization
+        type: string
+      arch:
+        description: Target architecture (arm64 uses other/Mac/mac_ARM_args.gn; x64 uses other/Mac/mac_args.gn)
+        required: true
+        default: arm64
+        type: choice
+        options:
+          - arm64
+          - x64
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-browser-macos-${{ inputs.ref }}-${{ inputs.arch }}
+  cancel-in-progress: false
+
+env:
+  # version.py pins THORIUM_VERSION; keep this in sync when it is bumped.
+  THORIUM_VERSION: "160.0.8195.84"
+
+jobs:
+  build:
+    name: Build macOS (${{ inputs.arch }})
+    runs-on: [self-hosted, macos]
+    timeout-minutes: 360
+    steps:
+      - name: Preflight checks (free disk and physical memory)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CR_DIR="$HOME/chromium/src"
+          DEPOT_TOOLS_DIR="$HOME/depot_tools"
+          {
+            echo "CR_DIR=$CR_DIR"
+            echo "DEPOT_TOOLS_DIR=$DEPOT_TOOLS_DIR"
+          } >> "$GITHUB_ENV"
+          required_kb=$((150 * 1024 * 1024))
+          for probe in "$HOME" "/"; do
+            avail_kb="$(df -k "$probe" | awk 'NR==2 {print $4}')"
+            avail_gb=$((avail_kb / 1024 / 1024))
+            fs="$(df -k "$probe" | awk 'NR==2 {print $1}')"
+            echo "Free disk on $fs (probe $probe): ${avail_gb} GB (required: 150 GB)"
+            if [ "$avail_kb" -lt "$required_kb" ]; then
+              echo "::error::At least 150 GB of free disk is required on the volume holding $probe; found ${avail_gb} GB."
+              exit 1
+            fi
+          done
+          mem_bytes="$(sysctl -n hw.memsize)"
+          ram_gb=$((mem_bytes / 1024 / 1024 / 1024))
+          echo "Physical memory: ${ram_gb} GB (required: 28 GB)"
+          if [ "$mem_bytes" -lt $((28 * 1024 * 1024 * 1024)) ]; then
+            echo "::error::At least 28 GB of physical RAM is required to build Thorium; this machine has ${ram_gb} GB."
+            exit 1
+          fi
+
+      - name: Verify Xcode and command-line tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The Xcode and macOS SDK versions required by Chromium 160.0.8195.84 are
+          # NOT pinned in this repository; Chromium's macOS build instructions are
+          # authoritative. This step only verifies that a working Xcode toolchain
+          # exists and prints its version. See docs/RELEASE_BUILDS_WINDOWS_MACOS.md.
+          if ! command -v xcodebuild >/dev/null 2>&1; then
+            echo "::error::xcodebuild was not found. Install Xcode (not only the Command Line Tools) and run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer && sudo xcodebuild -license accept"
+            exit 1
+          fi
+          xcodebuild -version
+          xcode-select -p
+          sw_vers
+          uname -m
+          if xcrun --sdk macosx --show-sdk-version >/dev/null 2>&1; then
+            echo "macOS SDK: $(xcrun --sdk macosx --show-sdk-version)"
+          else
+            echo "::warning::Could not query the macOS SDK version via xcrun; continuing anyway."
+          fi
+          if [ "${{ inputs.arch }}" = "x64" ] && [ "$(uname -m)" = "arm64" ]; then
+            if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              echo "::error::An x64 build was requested on an Apple Silicon host, but Rosetta 2 is not installed. Run: softwareupdate --install-rosetta --agree-to-license"
+              exit 1
+            fi
+            echo "Rosetta 2 is available."
+          fi
+          # Chromium's macOS hooks do not require CocoaPods for the browser, but the
+          # Chromium documentation mentions CocoaPods for some configurations. Warn
+          # only; do not fail the build here.
+          if command -v pod >/dev/null 2>&1; then
+            echo "CocoaPods: $(pod --version)"
+          else
+            echo "::warning::CocoaPods (pod) was not found. Chromium's macOS browser build does not use CocoaPods; install it only if a hook asks for it (sudo gem install cocoapods)."
+          fi
+
+      - name: Check out Thorium
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Locate or clone depot_tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "$DEPOT_TOOLS_DIR/gclient" ]; then
+            echo "Using existing depot_tools at $DEPOT_TOOLS_DIR (left untouched)."
+          else
+            echo "depot_tools not found at $DEPOT_TOOLS_DIR; cloning from chromium.googlesource.com"
+            mkdir -p "$(dirname "$DEPOT_TOOLS_DIR")"
+            git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git "$DEPOT_TOOLS_DIR"
+            test -f "$DEPOT_TOOLS_DIR/gclient" || { echo "::error::depot_tools clone did not produce gclient under $DEPOT_TOOLS_DIR."; exit 1; }
+          fi
+          echo "$DEPOT_TOOLS_DIR" >> "$GITHUB_PATH"
+
+      - name: Shallow-fetch pinned Chromium and sync dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          # version.py --download is the supported Thorium bootstrap. For a
+          # non-full-history download it fetches only tag THORIUM_VERSION from
+          # chromium.googlesource.com and then runs, from chromium_sync.py:
+          #   gclient sync --no-history --force --reset --nohooks --delete_unversioned_trees
+          #   gclient runhooks
+          # which covers the sync and hooks phases called out for this workflow.
+          # On macOS the hooks download both Intel and Apple Silicon PGO
+          # profiles (checkout_pgo_profiles=True in the .gclient template).
+          python version.py --download --chromium-src "$CR_DIR" --thorium-root "$GITHUB_WORKSPACE" --depot-tools "$DEPOT_TOOLS_DIR"
+
+      - name: Apply Thorium overlays and patches
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python setup.py --chromium-src "$CR_DIR" --thorium-root "$GITHUB_WORKSPACE"
+
+      - name: Stage GN args for the selected architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${{ inputs.arch }}"
+          if [ "$arch" = "arm64" ]; then
+            source_args="other/Mac/mac_ARM_args.gn"
+          else
+            source_args="other/Mac/mac_args.gn"
+            echo "Note: other/Mac/mac_args.gn selects thorium_x86_profile = \"avx2_fma\" (Intel builds only)."
+          fi
+          source_path="$GITHUB_WORKSPACE/$source_args"
+          if [ ! -f "$source_path" ]; then
+            echo "::error::GN args file not found in the checkout: $source_path"
+            exit 1
+          fi
+          mkdir -p "$CR_DIR/out/thorium"
+          cp "$source_path" "$CR_DIR/out/thorium/args.gn"
+          echo "Staged $source_args as $CR_DIR/out/thorium/args.gn"
+          head -n 5 "$CR_DIR/out/thorium/args.gn"
+
+      - name: Generate Ninja files (gn gen)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CR_DIR"
+          gn gen out/thorium
+
+      - name: "Build (autoninja: thorium)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CR_DIR"
+          if ! autoninja -C out/thorium thorium; then
+            echo "::error::autoninja failed for target 'thorium'. The target name is taken from build.py's macOS default phase ([thorium] then [chrome/installer/mac:mac]) and docs/BUILDING_MAC.md; it has NOT been verified against the pinned tree by CI. Inspect the generated build with: gn ls out/thorium. The repository-verified alternative is: python3 build.py --expect-os mac --expect-cpu ${{ inputs.arch }}"
+            exit 1
+          fi
+          app="$CR_DIR/out/thorium/Thorium.app"
+          if [ ! -d "$app" ]; then
+            echo "::error::Thorium.app was not produced at $app. The build may have completed but not assembled the app bundle; inspect out/thorium and the build log."
+            exit 1
+          fi
+          echo "Thorium.app present at $app"
+
+      - name: Verify Chromium pkg-dmg tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_dmg="$CR_DIR/chrome/installer/mac/pkg-dmg"
+          if [ ! -f "$pkg_dmg" ]; then
+            echo "pkg-dmg missing from the checkout; fetching the pinned copy for tag ${THORIUM_VERSION}"
+            encoded="$RUNNER_TEMP/pkg-dmg.base64"
+            curl --fail --location --retry 3 --retry-all-errors \
+              --output "$encoded" \
+              "https://chromium.googlesource.com/chromium/src/+/${THORIUM_VERSION}/chrome/installer/mac/pkg-dmg?format=TEXT"
+            python3 -c \
+              'import base64, pathlib, sys; pathlib.Path(sys.argv[2]).write_bytes(base64.b64decode(pathlib.Path(sys.argv[1]).read_bytes(), validate=True))' \
+              "$encoded" "$pkg_dmg"
+            chmod 0755 "$pkg_dmg"
+          fi
+          if ! test -x "$pkg_dmg"; then
+            chmod 0755 "$pkg_dmg"
+          fi
+          head -n 1 "$pkg_dmg" | grep -q '^#!/usr/bin/perl' || {
+            echo "::error::$pkg_dmg does not start with a perl shebang; refusing to use it."
+            exit 1
+          }
+          echo "pkg-dmg OK: $pkg_dmg"
+
+      - name: Create and verify the DMG
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          for attempt in 1 2 3; do
+            echo "Creating Thorium_MacOS.dmg: attempt $attempt of 3"
+            rm -f "$CR_DIR/out/thorium/Thorium_MacOS.dmg"
+            if python3 create_dmg.py --chromium-src "$CR_DIR" --thorium-root "$GITHUB_WORKSPACE"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::DMG creation failed after three attempts"
+              exit 1
+            fi
+            sleep 10
+          done
+          dmg="$CR_DIR/out/thorium/Thorium_MacOS.dmg"
+          test -f "$dmg"
+          hdiutil verify "$dmg"
+          # create_dmg.py ad-hoc signs the bundle (codesign --force --deep --sign -).
+          # This is not Developer ID signing and is not notarization; see
+          # docs/RELEASE_BUILDS_WINDOWS_MACOS.md.
+          codesign --verify --deep --strict --verbose=2 "$CR_DIR/out/thorium/Thorium.app"
+
+      - name: Collect DMG and SHA256SUMS
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch="${{ inputs.arch }}"
+          stage="$GITHUB_WORKSPACE/dmg-dist"
+          mkdir -p "$stage"
+          case "$arch" in
+            arm64) name="Thorium_MacOS_ARM64.dmg" ;;
+            x64)   name="Thorium_MacOS_x64.dmg" ;;
+          esac
+          cp "$CR_DIR/out/thorium/Thorium_MacOS.dmg" "$stage/$name"
+          ( cd "$stage" && shasum -a 256 "$name" > "$name.sha256" )
+          {
+            echo "Chromium/Thorium version: ${THORIUM_VERSION}"
+            echo "Target architecture: $arch"
+            echo "Thorium ref: ${{ inputs.ref }}"
+            echo "Thorium revision: ${{ github.sha }}"
+            echo "Runner architecture: $(uname -m)"
+            echo "DMG filename: $name"
+            echo "DMG SHA-256: $(awk '{print $1}' "$stage/$name.sha256")"
+            sw_vers
+            xcodebuild -version || true
+            python3 --version
+          } > "$stage/${name%.dmg}.package-info.txt"
+          ( cd "$stage" && shasum -a 256 "$name" "$name.sha256" "${name%.dmg}.package-info.txt" > SHA256SUMS.txt )
+          cat "$stage/SHA256SUMS.txt"
+
+      - name: Upload DMG artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-macos-${{ inputs.arch }}
+          path: dmg-dist/
+          if-no-files-found: warn
+          retention-days: 14

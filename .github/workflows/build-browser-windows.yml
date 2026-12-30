@@ -1,0 +1,288 @@
+name: Build Thorium (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Thorium Git ref to build (branch, tag, or commit SHA)
+        required: true
+        default: thorium-optimization
+        type: string
+      profile:
+        description: SIMD profile for the build (see docs/ABOUT_RELEASES.md)
+        required: true
+        default: avx
+        type: choice
+        options:
+          - avx
+          - avx2_fma
+          - sse2
+          - avx512_skx
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-browser-windows-${{ inputs.ref }}-${{ inputs.profile }}
+  cancel-in-progress: false
+
+env:
+  # version.py pins THORIUM_VERSION; keep this in sync when it is bumped.
+  THORIUM_VERSION: "160.0.8195.84"
+  CR_DIR: 'C:\src\chromium\src'
+  DEPOT_TOOLS_DIR: 'C:\src\depot_tools'
+
+jobs:
+  build:
+    name: Build Windows (${{ inputs.profile }})
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 360
+    steps:
+      - name: Preflight checks (free disk and physical memory)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $roots = @($env:GITHUB_WORKSPACE, $env:CR_DIR)
+          $drives = $roots |
+            ForEach-Object { [System.IO.Path]::GetPathRoot($_).TrimEnd('\') } |
+            Sort-Object -Unique
+          $failed = $false
+          foreach ($drive in $drives) {
+            $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$drive'"
+            if (-not $disk) {
+              Write-Host "::error::Could not query Win32_LogicalDisk for drive '$drive'."
+              exit 1
+            }
+            $freeGB = [math]::Round($disk.FreeSpace / 1GB, 1)
+            Write-Host "Drive ${drive} free space: $freeGB GB (required: 150 GB)"
+            if ($disk.FreeSpace -lt (150 * 1GB)) {
+              Write-Host "::error::Drive $drive has $freeGB GB free. Thorium requires at least 150 GB of free disk space on the drive hosting the Chromium checkout and the runner workspace."
+              $failed = $true
+            }
+          }
+          $ramBytes = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          $ramGB = [math]::Round($ramBytes / 1GB, 1)
+          Write-Host "Physical memory: $ramGB GB (required: 28 GB)"
+          if ($ramBytes -lt (28 * 1GB)) {
+            Write-Host "::error::At least 28 GB of physical RAM is required to build Thorium; this machine has $ramGB GB."
+            $failed = $true
+          }
+          if ($failed) { exit 1 }
+
+      - name: Verify Visual Studio and Windows SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Repository evidence for the toolchain (not a Chromium-documented minimum):
+          # other/depot-tools-package-vs2022.patch sets EXPECTED_SDK_VERSION = "10.0.26100.0"
+          # and supports packaging Visual Studio 2022 as well as VS 2026 from a Windows runner.
+          # Chromium's Windows build instructions remain authoritative; the exact minimum
+          # VS/SDK pair for Chromium 160.0.8195.84 is NOT verified in this repository.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path $vswhere)) {
+            Write-Host "::error::vswhere.exe not found at $vswhere. Install Visual Studio 2022 (17.x) or Visual Studio 2026 (18.x) with the 'Desktop development with C++' workload before running this workflow."
+            exit 1
+          }
+          $installs = @(& $vswhere -all -products * -format json | ConvertFrom-Json)
+          $vs = $installs | Where-Object {
+            $_.installationVersion -match '^17\.' -or $_.installationVersion -match '^18\.'
+          }
+          if (-not $vs) {
+            Write-Host "::error::No Visual Studio 2022 (17.x) or Visual Studio 2026 (18.x) installation was found. Chromium M160 builds on Windows require a current Visual Studio with the C++ workload; see docs/RELEASE_BUILDS_WINDOWS_MACOS.md."
+            exit 1
+          }
+          foreach ($install in $vs) {
+            Write-Host "Found Visual Studio $($install.installationVersion) at $($install.installationPath)"
+          }
+          $sdkInclude = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include\10.0.26100.0'
+          if (-not (Test-Path $sdkInclude)) {
+            Write-Host "::error::Windows SDK 10.0.26100.0 not found at $sdkInclude. The repository pins this SDK in other/depot-tools-package-vs2022.patch. Install the matching SDK from the VS installer (modify -> Individual components) and retry."
+            exit 1
+          }
+          Write-Host "Windows SDK 10.0.26100.0 found at $sdkInclude"
+
+      - name: Check out Thorium
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Locate or clone depot_tools
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path (Join-Path $env:DEPOT_TOOLS_DIR 'gclient.bat')) {
+            Write-Host "Using existing depot_tools at $env:DEPOT_TOOLS_DIR (left untouched)."
+          } else {
+            Write-Host "depot_tools not found at $env:DEPOT_TOOLS_DIR; cloning from chromium.googlesource.com"
+            New-Item -ItemType Directory -Force -Path (Split-Path $env:DEPOT_TOOLS_DIR) | Out-Null
+            git clone https://chromium.googlesource.com/chromium/tools/depot_tools.git $env:DEPOT_TOOLS_DIR
+            if (-not (Test-Path (Join-Path $env:DEPOT_TOOLS_DIR 'gclient.bat'))) {
+              Write-Host "::error::depot_tools clone did not produce gclient.bat under $env:DEPOT_TOOLS_DIR."
+              exit 1
+            }
+          }
+          $env:DEPOT_TOOLS_DIR | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Shallow-fetch pinned Chromium and sync dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            # version.py --download is the supported Thorium bootstrap. For a
+            # non-full-history download it fetches only tag THORIUM_VERSION from
+            # chromium.googlesource.com and then runs, from chromium_sync.py:
+            #   gclient sync --no-history --force --reset --nohooks --delete_unversioned_trees
+            #   gclient runhooks
+            # which covers the sync and hooks phases called out for this workflow.
+            python version.py --download --chromium-src $env:CR_DIR --thorium-root $env:GITHUB_WORKSPACE --depot-tools $env:DEPOT_TOOLS_DIR
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Apply Thorium overlays and patches
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:GITHUB_WORKSPACE
+          try {
+            $setupArgs = @('setup.py', '--chromium-src', $env:CR_DIR, '--thorium-root', $env:GITHUB_WORKSPACE)
+            if ('${{ inputs.profile }}' -eq 'sse2') {
+              # docs/BUILDING_WIN.md: 32-bit SSE2 builds apply additional source
+              # patches via setup.py --sse2.
+              $setupArgs += '--sse2'
+            }
+            python @setupArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Stage GN args for the selected profile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $profile = '${{ inputs.profile }}'
+          $argsFile = switch ($profile) {
+            'avx'        { 'win_args.gn' }
+            'avx2_fma'   { 'other/AVX2/win_AVX2_args.gn' }
+            'sse2'       { 'other/SSE2/win32_SSE2_args.gn' }
+            'avx512_skx' { 'other/AVX512/win_AVX512_args.gn' }
+            default      { Write-Host "::error::Unknown profile: $profile"; exit 1 }
+          }
+          if ($profile -eq 'sse2') {
+            Write-Host 'Note: the SSE2 Windows configuration targets win32 x86 (target_cpu = "x86"), not x64.'
+          }
+          $source = Join-Path $env:GITHUB_WORKSPACE $argsFile
+          if (-not (Test-Path $source)) {
+            Write-Host "::error::GN args file not found in the checkout: $source"
+            exit 1
+          }
+          $outDir = Join-Path $env:CR_DIR 'out\thorium'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item $source (Join-Path $outDir 'args.gn') -Force
+          Write-Host "Staged $argsFile as $outDir\args.gn"
+          Get-Content (Join-Path $outDir 'args.gn') -TotalCount 5
+
+      - name: Generate Ninja files (gn gen)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:CR_DIR
+          try {
+            gn gen out\thorium
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: "Build (autoninja: thorium and thorium_installer)"
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:CR_DIR
+          try {
+            autoninja -C out\thorium thorium thorium_installer
+            $code = $LASTEXITCODE
+          } finally {
+            Pop-Location
+          }
+          if ($code -ne 0) {
+            Write-Host "::error::autoninja failed with exit code $code. The target names 'thorium' and 'thorium_installer' are taken from build.py (Windows default phase builds 'thorium_installer'; '--no-installer' builds 'thorium') and docs/BUILDING_WIN.md. If the pinned tree renamed them, inspect the generated build with: gn ls out\thorium"
+            exit $code
+          }
+
+      - name: Collect mini installer, portable ZIP, and SHA256SUMS
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $profile = '${{ inputs.profile }}'
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'installer-dist'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $outDir = Join-Path $env:CR_DIR 'out\thorium'
+          # build.py reports the profile-named mini installer under out\thorium;
+          # is_windows_installer_target() recognises names matching
+          # thorium_*_mini_installer.exe. Uncompressed intermediates are skipped.
+          $installers = @(
+            Get-ChildItem -Path $outDir -Recurse -File -Filter '*mini_installer*.exe' |
+              Where-Object { $_.Name -notmatch 'uncompressed' }
+          )
+          if ($installers.Count -eq 0) {
+            Write-Host "::error::No profile-named mini installer (*mini_installer*.exe) was found under $outDir. The 'thorium_installer' target is expected to produce one; see docs/BUILDING_WIN.md."
+            exit 1
+          }
+          foreach ($installer in $installers) {
+            Copy-Item $installer.FullName (Join-Path $stage $installer.Name) -Force
+            Write-Host "Collected installer: $($installer.Name)"
+          }
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if (-not $sevenZip) {
+            foreach ($candidate in @(
+              (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+              (Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe')
+            )) {
+              if (Test-Path $candidate) { $sevenZip = $candidate; break }
+            }
+          }
+          if (-not $sevenZip) {
+            Write-Host "::error::7-Zip was not found on PATH or under the standard install locations. infra/portable/portable.py needs it to extract the mini installer. Install 7-Zip on the runner and retry."
+            exit 1
+          }
+          $portableProfile = switch ($profile) {
+            'avx'        { 'AVX' }
+            'avx2_fma'   { 'AVX2' }
+            'sse2'       { 'SSE2' }
+            'avx512_skx' { 'AVX512' }
+          }
+          foreach ($installer in $installers) {
+            $zipName = "Thorium_${portableProfile}_$($env:THORIUM_VERSION)_portable.zip"
+            python infra/portable/portable.py --platform windows --input $installer.FullName --output (Join-Path $stage $zipName) --profile $portableProfile --expected-version $env:THORIUM_VERSION
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "::error::infra/portable/portable.py failed for $($installer.FullName). The installer may not be browser-only, or the passed --profile conflicts with the profile label inferred from the installer filename."
+              exit $LASTEXITCODE
+            }
+          }
+          $files = @(Get-ChildItem -Path $stage -File)
+          $lines = foreach ($file in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            "$hash  $($file.Name)"
+          }
+          [IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS.txt'), ($lines -join "`n") + "`n")
+          Get-Content (Join-Path $stage 'SHA256SUMS.txt')
+
+      - name: Upload installer artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: thorium-windows-${{ inputs.profile }}
+          path: installer-dist/
+          if-no-files-found: warn
+          retention-days: 14
